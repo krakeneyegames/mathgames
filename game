@@ -1,0 +1,966 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pixel RPG - Open World Adventure</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 20px;
+      background: linear-gradient(to bottom, #001122, #000);
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      font-family: monospace;
+      color: #fff;
+    }
+    canvas {
+      border: 3px solid #444;
+      background: #000;
+      image-rendering: pixelated;
+      image-rendering: -moz-crisp-edges;
+      image-rendering: crisp-edges;
+      box-shadow: 0 0 30px rgba(0,100,255,0.5);
+    }
+    #info {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      font-size: 14px;
+      background: rgba(0,0,0,0.7);
+      padding: 10px;
+      border-radius: 5px;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game" width="960" height="576"></canvas>
+  <div id="info">
+    Pixel RPG - Open World<br>
+    Arrows: Move | E: Interact | Battle: 1-6 keys<br>
+    B: Buy in shop | Save auto! R: Restart
+  </div>
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+
+    const SCALE = 3;
+    const TPX = 48;
+    const TILE_W = 60;
+    const TILE_H = 35;
+
+    const classData = {
+      warrior: { atk: 20, def: 12, spell: 'Cleave', spellDmg: 30, color: '#c00' },
+      mage:    { atk: 12, def:  6, spell: 'Fireball', spellDmg: 35, color: '#44a' },
+      druid:   { atk: 14, def: 10, spell: 'Regrowth', spellDmg: 0, heal: 30, color: '#080' },
+      archer:  { atk: 22, def:  7, spell: 'Piercing Shot', spellDmg: 32, color: '#850' }
+    };
+
+    let state = 'title';
+    let player = { x: 5, y: 5 };
+    let entities = [];
+    let map = [];
+    let questProgress = 0;
+    let goblinKilled = 0;
+    let caveOpen = false;
+    let doorX = 30;
+    let doorY = 12;
+    let currentDialog = null;
+    let dialogLineTimer = 0;
+    let battle = {};
+    let camX = 0;
+    let camY = 0;
+
+    // ====================
+    // MAP FUNCTIONS
+    // ====================
+    function mapRect(x1, y1, w, h, tile) {
+      for (let dy = 0; dy < h; dy++) {
+        for (let dx = 0; dx < w; dx++) {
+          const nx = x1 + dx;
+          const ny = y1 + dy;
+          if (nx >= 0 && nx < TILE_W && ny >= 0 && ny < TILE_H) {
+            map[ny][nx] = tile;
+          }
+        }
+      }
+    }
+
+    function mapLineH(x1, y, x2, tile) {
+      mapRect(x1, y, x2 - x1 + 1, 1, tile);
+    }
+
+    function mapLineV(x, y1, y2, tile) {
+      mapRect(x, y1, 1, y2 - y1 + 1, tile);
+    }
+
+    function placeTrees(x1, y1, w, h, num) {
+      for (let i = 0; i < num; i++) {
+        let xx = x1 + Math.floor(Math.random() * w);
+        let yy = y1 + Math.floor(Math.random() * h);
+        if (map[yy][xx] === 0) {
+          map[yy][xx] = 2;
+        }
+      }
+    }
+
+    function initMap() {
+      map = Array.from({length: TILE_H}, () => Array(TILE_W).fill(0));
+
+      // Borders
+      for (let y = 0; y < TILE_H; y++) {
+        map[y][0] = map[y][TILE_W - 1] = 2;
+      }
+      for (let x = 0; x < TILE_W; x++) {
+        map[0][x] = map[TILE_H - 1][x] = 2;
+      }
+
+      // Village / Forest (cols 1-15, rows 1-15)
+      mapRect(1, 1, 15, 15, 0);
+      mapLineH(1, 6, 25, 1); // Main path
+      mapLineV(10, 1, 15, 1);
+      mapLineH(1, 10, 8, 1);
+      placeTrees(1, 1, 15, 15, 35); // Dense trees
+
+      // Plains (cols 16-30, rows 1-20)
+      mapRect(16, 1, 15, 20, 0);
+      mapLineH(16, 14, 30, 1);
+      placeTrees(17, 2, 12, 15, 15); // Sparser
+
+      // Cave entrance door (rock)
+      map[doorY][doorX] = 3;
+
+      // Cave area (cols 31-59, rows 5-28)
+      mapRect(31, 5, 29, 24, 5); // Walls
+      mapRect(32, 6, 27, 20, 4); // Floor
+      mapRect(40, 9, 4, 4, 3); // Rocks inside
+      mapRect(50, 15, 3, 3, 3);
+      // Boss room
+      mapRect(55, 10, 4, 5, 4);
+      mapRect(54, 9, 6, 7, 5);
+
+      // Open door if unlocked
+      if (caveOpen) {
+        map[doorY][doorX] = 4;
+      }
+    }
+
+    // ====================
+    // SAVE/LOAD
+    // ====================
+    function saveGame() {
+      const saveData = {
+        player: {
+          cls: player.cls,
+          level: player.level,
+          xp: player.xp,
+          xpNext: player.xpNext,
+          gold: player.gold,
+          potions: player.potions,
+          pet: player.pet,
+          x: player.x,
+          y: player.y,
+          hp: player.hp,
+          maxhp: player.maxhp,
+          atk: player.atk,
+          def: player.def,
+          hasSpell: player.hasSpell
+        },
+        questProgress,
+        goblinKilled,
+        caveOpen
+      };
+      localStorage.setItem('pixelRPG', JSON.stringify(saveData));
+    }
+
+    function loadGame() {
+      const save = localStorage.getItem('pixelRPG');
+      if (save) {
+        const data = JSON.parse(save);
+        player.cls = data.player.cls;
+        player.level = data.player.level || 1;
+        player.xp = data.player.xp || 0;
+        player.xpNext = data.player.xpNext || 100;
+        player.gold = data.player.gold || 50;
+        player.potions = data.player.potions || 3;
+        player.pet = data.pet || null;
+        player.x = data.player.x || 5;
+        player.y = data.player.y || 5;
+        player.hp = data.player.hp || 100;
+        player.maxhp = data.player.maxhp || 100;
+        player.atk = data.player.atk || classData[player.cls]?.atk || 15;
+        player.def = data.player.def || 10;
+        player.hasSpell = data.player.hasSpell || false;
+        questProgress = data.questProgress || 0;
+        goblinKilled = data.goblinKilled || 0;
+        caveOpen = data.caveOpen || false;
+        state = 'overworld';
+        initMap(); // Re-init map and apply caveOpen
+        initEntities();
+        return true;
+      }
+      return false;
+    }
+
+    function resetGame(hard = true) {
+      if (hard) localStorage.removeItem('pixelRPG');
+      state = 'title';
+      player = { x: 5, y: 5 };
+      questProgress = 0;
+      goblinKilled = 0;
+      caveOpen = false;
+      currentDialog = null;
+      battle = {};
+      initMap();
+      initEntities();
+    }
+
+    // ====================
+    // ENTITIES
+    // ====================
+    function initEntities() {
+      entities = [
+        // Village NPCs
+        { x: 5, y: 4, type: 'npc1' },
+        { x: 9, y: 3, type: 'shop' },
+        // Forest slimes
+        { x: 7, y: 8, type: 'wildpet-slime' },
+        { x: 12, y: 10, type: 'wildpet-slime' },
+        // Plains wolves
+        { x: 21, y: 15, type: 'wildpet-wolf' },
+        { x: 24, y: 17, type: 'wildpet-wolf' },
+        // Deep forest goblins
+        { x: 18, y: 5, type: 'enemy-goblin' },
+        { x: 22, y: 7, type: 'enemy-goblin' },
+        { x: 20, y: 9, type: 'enemy-goblin' },
+        { x: 25, y: 6, type: 'enemy-goblin' },
+        // Plains npc2
+        { x: 18, y: 12, type: 'npc2' },
+        // Cave bats
+        { x: 35, y: 8, type: 'enemy-bat' },
+        { x: 38, y: 11, type: 'enemy-bat' },
+        { x: 41, y: 9, type: 'enemy-bat' },
+        // Boss
+        { x: 56, y: 11, type: 'boss-bat' }
+      ];
+    }
+
+    function findInteractEnt() {
+      for (let ent of entities) {
+        const dx = ent.x - player.x;
+        const dy = ent.y - player.y;
+        if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1 && (dx !== 0 || dy !== 0)) {
+          return ent;
+        }
+      }
+      return null;
+    }
+
+    // ====================
+    // PLAYER MOVEMENT
+    // ====================
+    function movePlayer(dx, dy) {
+      const nx = player.x + dx;
+      const ny = player.y + dy;
+      if (nx < 1 || nx >= TILE_W - 1 || ny < 1 || ny >= TILE_H - 1) return;
+      if (map[ny][nx] >= 2) return;
+      player.x = nx;
+      player.y = ny;
+    }
+
+    function interact() {
+      const ent = findInteractEnt();
+      if (!ent) return;
+      const t = ent.type;
+      if (t.startsWith('wildpet-') || t.startsWith('enemy-') || t === 'boss-bat') {
+        enterBattle(ent);
+      } else if (t === 'npc1') {
+        handleNpc1();
+      } else if (t === 'npc2') {
+        handleNpc2();
+      } else if (t === 'shop') {
+        handleShop();
+      }
+    }
+
+    function handleNpc1() {
+      let msgs;
+      if (questProgress === 0) {
+        msgs = ['Slimes are ruining crops! Catch one please!'];
+        questProgress = 1;
+        saveGame();
+      } else if (questProgress === 1) {
+        if (player.pet && player.pet.type === 'slime') {
+          msgs = ['Perfect! Spell unlocked. Now slay 3 goblins!'];
+          questProgress = 2;
+          player.hasSpell = true;
+          goblinKilled = 0;
+          saveGame();
+        } else {
+          msgs = ['Catch a slime first!'];
+        }
+      } else if (questProgress === 2) {
+        if (goblinKilled >= 3) {
+          msgs = ['Goblins gone! Good work.'];
+          questProgress = 3;
+          saveGame();
+        } else {
+          msgs = [`${3 - goblinKilled} goblins left!`];
+        }
+      } else {
+        msgs = ['Hero!'];
+      }
+      showDialog(msgs);
+    }
+
+    function handleNpc2() {
+      let msgs;
+      if (questProgress === 3) {
+        msgs = ['Wolves threaten us. Catch one!'];
+        questProgress = 4;
+        saveGame();
+      } else if (questProgress === 4) {
+        if (player.pet && player.pet.type === 'wolf') {
+          msgs = ['Tamed! Cave open, slay bat boss!'];
+          caveOpen = true;
+          map[doorY][doorX] = 4;
+          questProgress = 5;
+          saveGame();
+        } else {
+          msgs = ['Catch the wolf!'];
+        }
+      } else {
+        msgs = ['?'];
+      }
+      showDialog(msgs);
+    }
+
+    function handleShop() {
+      const canBuy = player.gold >= 25;
+      const msgs = canBuy ?
+        ['Potions heal 50 HP in battle for 25g.', 'Press B to buy, SPACE to leave.'] :
+        ['No gold? Poor adventurer!'];
+      currentDialog = { lines: [msgs], line: 0, isShop: true, canBuy };
+    }
+
+    function showDialog(lines) {
+      currentDialog = { lines: Array.isArray(lines) ? lines : [lines], line: 0 };
+      dialogLineTimer = 180;
+    }
+
+    function advanceDialog() {
+      currentDialog.line++;
+      if (currentDialog.line >= currentDialog.lines.length) {
+        currentDialog = null;
+        dialogLineTimer = 0;
+      } else {
+        dialogLineTimer = 180;
+      }
+    }
+
+    // ====================
+    // BATTLE
+    // ====================
+    function enterBattle(ent) {
+      state = 'battle';
+      const entParts = ent.type.split('-');
+      const entType = entParts[entParts.length - 1];
+      const isWild = ent.type.startsWith('wildpet');
+      let eBase = { def: 4 };
+      switch (entType) {
+        case 'slime':
+          eBase = { hp: 45, maxhp: 45, atk: 7, def: 3 };
+          break;
+        case 'goblin':
+          eBase = { hp: 75, maxhp: 75, atk: 16, def: 7 };
+          break;
+        case 'wolf':
+          eBase = { hp: 95, maxhp: 95, atk: 20, def: 9 };
+          break;
+        case 'bat':
+          eBase = { hp: 60, maxhp: 60, atk: 14, def: 5 };
+          break;
+        case 'boss-bat':
+          eBase = { hp: 280, maxhp: 280, atk: 28, def: 14 };
+          break;
+      }
+      // Scale with player level
+      const scale = 1 + player.level * 0.15;
+      battle.enemy = {
+        type: entType.charAt(0).toUpperCase() + entType.slice(1),
+        isWild,
+        hp: Math.floor(eBase.hp * scale),
+        maxhp: Math.floor(eBase.maxhp * scale),
+        atk: Math.floor(eBase.atk + player.level * 1.2),
+        def: Math.floor(eBase.def + player.level * 0.3),
+        cls: entType
+      };
+      battle.playerTurn = true;
+      battle.enemyTurnTimer = 0;
+      battle.messages = [];
+      battle.sourceEnt = ent;
+    }
+
+    function playerAction(action) {
+      if (!battle.playerTurn || state !== 'battle') return;
+      battle.playerTurn = false;
+      battle.enemyTurnTimer = 60;
+      let dmg;
+
+      switch (action) {
+        case 'attack':
+          dmg = Math.max(1, player.atk - battle.enemy.def + Math.floor(Math.random() * 8));
+          battle.enemy.hp -= dmg;
+          battle.messages.push(`Attack! ${dmg} dmg`);
+          break;
+        case 'spell':
+          if (player.cls === 'druid') {
+            const heal = classData[player.cls].heal + Math.floor(Math.random() * 12);
+            player.hp = Math.min(player.maxhp, player.hp + heal);
+            battle.messages.push(`Heal ${heal} HP!`);
+          } else {
+            const sdmg = classData[player.cls].spellDmg + Math.floor(Math.random() * 7) - 3;
+            dmg = Math.max(1, sdmg - battle.enemy.def + Math.floor(Math.random() * 6));
+            battle.enemy.hp -= dmg;
+            battle.messages.push(`${classData[player.cls].spell}! ${dmg} dmg`);
+          }
+          break;
+        case 'pet':
+          dmg = Math.max(1, player.pet.atk - battle.enemy.def + Math.floor(Math.random() * 6));
+          battle.enemy.hp -= dmg;
+          battle.messages.push(`Pet! ${dmg} dmg`);
+          break;
+        case 'potion':
+          if (player.potions > 0) {
+            player.potions--;
+            player.hp = Math.min(player.maxhp, player.hp + 50);
+            battle.messages.push('Potion! +50 HP');
+            saveGame();
+          }
+          break;
+        case 'catch':
+          const catchRate = 0.25 + 0.5 * (1 - battle.enemy.hp / battle.enemy.maxhp);
+          if (Math.random() < catchRate) {
+            const petType = battle.enemy.type.toLowerCase();
+            player.pet = {
+              type: petType,
+              level: 1,
+              xp: 0,
+              xpNext: 80,
+              maxhp: 55 + Math.floor(player.level * 6),
+              atk: 9 + Math.floor(player.level * 2)
+            };
+            player.pet.hp = Math.floor(player.pet.maxhp * 0.75);
+            battle.messages.push('Caught!');
+            endBattle(true);
+            saveGame();
+            return;
+          } else {
+            battle.messages.push('Missed...');
+          }
+          break;
+        case 'flee':
+          if (Math.random() < 0.75) {
+            battle.messages.push('Escaped!');
+            endBattle(false);
+            return;
+          } else {
+            battle.messages.push('Trapped!');
+          }
+          break;
+      }
+
+      if (battle.enemy.hp <= 0) {
+        battle.messages.push('Victory!');
+        endBattle(true);
+        return;
+      }
+    }
+
+    function endBattle(win) {
+      if (win) {
+        const eType = battle.enemy.type.toLowerCase();
+        const xpGain = Math.floor(battle.enemy.maxhp / 3 + 15);
+        player.xp += xpGain;
+        player.gold += Math.floor(xpGain / 2 + 5);
+        if (eType === 'goblin') goblinKilled++;
+        if (eType === 'boss-bat') {
+          state = 'victory';
+        } else {
+          const idx = entities.indexOf(battle.sourceEnt);
+          if (idx > -1) entities.splice(idx, 1);
+        }
+        checkLevelUp();
+        if (player.pet) {
+          player.pet.xp += Math.floor(xpGain / 2);
+          checkPetLevelUp();
+        }
+        saveGame();
+      }
+      battle = {};
+      state = 'overworld';
+    }
+
+    function checkLevelUp() {
+      while (player.xp >= player.xpNext) {
+        player.level++;
+        player.xp -= player.xpNext;
+        player.xpNext = Math.floor(player.xpNext * 1.4);
+        player.maxhp += 30;
+        player.hp = player.maxhp;
+        player.atk += 5;
+        player.def += 2;
+      }
+    }
+
+    function checkPetLevelUp() {
+      if (!player.pet) return;
+      while (player.pet.xp >= player.pet.xpNext) {
+        player.pet.level++;
+        player.pet.xp -= player.pet.xpNext;
+        player.pet.xpNext = Math.floor(player.pet.xpNext * 1.4);
+        player.pet.maxhp += 20;
+        player.pet.hp = player.pet.maxhp;
+        player.pet.atk += 4;
+      }
+    }
+
+    // ====================
+    // DRAWING
+    // ====================
+    function drawTile(sx, sy, tid) {
+      switch (tid) {
+        case 0: // grass
+          ctx.fillStyle = '#0a3';
+          ctx.fillRect(sx, sy, TPX, TPX);
+          ctx.fillStyle = '#070';
+          for (let i = 1; i < 16; i += 3) {
+            for (let j = 1; j < 16; j += 3) {
+              ctx.fillRect(sx + i * SCALE, sy + j * SCALE, SCALE * 2, SCALE * 2);
+            }
+          }
+          break;
+        case 1: // path
+          ctx.fillStyle = '#ba8';
+          ctx.fillRect(sx, sy, TPX, TPX);
+          ctx.fillStyle = '#d9a';
+          ctx.fillRect(sx + 6 * SCALE, sy + 6 * SCALE, 8 * SCALE, 8 * SCALE);
+          break;
+        case 2: // tree
+          ctx.fillStyle = '#440';
+          ctx.fillRect(sx + 12 * SCALE, sy + 8 * SCALE, TPX - 24 * SCALE, TPX - 16 * SCALE);
+          ctx.fillStyle = '#220';
+          ctx.fillRect(sx + 16 * SCALE, sy + 4 * SCALE, 8 * SCALE, 12 * SCALE);
+          ctx.fillStyle = '#0a0';
+          ctx.fillRect(sx + 6 * SCALE, sy, 16 * SCALE, 12 * SCALE);
+          break;
+        case 3: // rock
+          ctx.fillStyle = '#555';
+          ctx.fillRect(sx, sy, TPX, TPX);
+          ctx.fillStyle = '#333';
+          ctx.fillRect(sx + 8 * SCALE, sy + 8 * SCALE, 8 * SCALE, 8 * SCALE);
+          break;
+        case 4: // cave floor
+          ctx.fillStyle = '#222';
+          ctx.fillRect(sx, sy, TPX, TPX);
+          ctx.fillStyle = '#111';
+          for (let i = 2; i < 14; i += 4) {
+            ctx.fillRect(sx + i * SCALE, sy + i * SCALE, SCALE * 2, SCALE * 2);
+          }
+          break;
+        case 5: // cave wall
+          ctx.fillStyle = '#333';
+          ctx.fillRect(sx, sy, TPX, TPX);
+          ctx.fillStyle = '#444';
+          ctx.fillRect(sx + 4 * SCALE, sy, 8 * SCALE, 6 * SCALE);
+          break;
+      }
+    }
+
+    function drawPlayer(sx, sy, cls) {
+      let bodyColor = '#666';
+      let headColor = '#ffc';
+      if (cls === 'warrior') bodyColor = '#c00';
+      else if (cls === 'mage') bodyColor = '#44a';
+      else if (cls === 'druid') bodyColor = '#080';
+      else if (cls === 'archer') bodyColor = '#850';
+      else if (cls === 'npc' || cls === 'npc1' || cls === 'npc2' || cls === 'shop') {
+        bodyColor = '#885';
+      } else if (cls === 'goblin') {
+        bodyColor = '#484';
+        headColor = '#8a6';
+      }
+
+      // Hat
+      if (cls === 'mage') {
+        ctx.fillStyle = '#44f';
+        ctx.fillRect(sx + 4*SCALE, sy -6*SCALE, 8*SCALE, 6*SCALE);
+      } else if (cls === 'druid') {
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(sx + 3*SCALE, sy -3*SCALE, 10*SCALE, 4*SCALE);
+      }
+
+      // Head
+      ctx.fillStyle = headColor;
+      ctx.fillRect(sx + 4*SCALE, sy, 8*SCALE, 7*SCALE);
+      ctx.fillStyle = '#000';
+      ctx.fillRect(sx + 6*SCALE, sy + 3*SCALE, SCALE, SCALE);
+      ctx.fillRect(sx + 9*SCALE, sy + 3*SCALE, SCALE, SCALE);
+
+      // Body
+      ctx.fillStyle = bodyColor;
+      ctx.fillRect(sx + 3*SCALE, sy + 7*SCALE, 10*SCALE, 8*SCALE);
+      // Arms
+      ctx.fillRect(sx, sy + 8*SCALE, 4*SCALE, 5*SCALE);
+      ctx.fillRect(sx + 12*SCALE, sy + 8*SCALE, 4*SCALE, 5*SCALE);
+      // Legs
+      ctx.fillStyle = '#440';
+      ctx.fillRect(sx + 4*SCALE, sy + 15*SCALE, 4*SCALE, 4*SCALE);
+      ctx.fillRect(sx + 9*SCALE, sy + 15*SCALE, 4*SCALE, 4*SCALE);
+    }
+
+    function drawSlime(sx, sy) {
+      ctx.fillStyle = '#5f5';
+      for (let dx = -7; dx <= 7; dx++) {
+        for (let dy = -6; dy <= 3; dy++) {
+          if (dx*dx + dy*dy < 45) {
+            ctx.fillRect(sx + (8 + dx)*SCALE, sy + (8 + dy)*SCALE, SCALE, SCALE);
+          }
+        }
+      }
+      ctx.fillStyle = '#8f8';
+      ctx.fillRect(sx + 12*SCALE, sy + 5*SCALE, 3*SCALE, 2*SCALE);
+      // Eyes
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(sx + 4*SCALE, sy + 4*SCALE, 3*SCALE, 3*SCALE);
+      ctx.fillRect(sx + 10*SCALE, sy + 4*SCALE, 3*SCALE, 3*SCALE);
+      ctx.fillStyle = '#000';
+      ctx.fillRect(sx + 5*SCALE, sy + 5*SCALE, SCALE, SCALE);
+      ctx.fillRect(sx + 11*SCALE, sy + 5*SCALE, SCALE, SCALE);
+    }
+
+    function drawWolf(sx, sy) {
+      // Body
+      ctx.fillStyle = '#a64';
+      ctx.fillRect(sx + 3*SCALE, sy + 6*SCALE, 10*SCALE, 8*SCALE);
+      // Head
+      ctx.fillRect(sx + 11*SCALE, sy + 4*SCALE, 6*SCALE, 6*SCALE);
+      // Ears
+      ctx.fillRect(sx + 13*SCALE, sy + 1*SCALE, 2*SCALE, 3*SCALE);
+      ctx.fillRect(sx + 16*SCALE, sy + 1*SCALE, 2*SCALE, 3*SCALE);
+      // Tail
+      ctx.fillRect(sx, sy + 8*SCALE, 4*SCALE, 2*SCALE);
+      // Legs
+      ctx.fillRect(sx + 4*SCALE, sy + 14*SCALE, 2*SCALE, 4*SCALE);
+      ctx.fillRect(sx + 9*SCALE, sy + 14*SCALE, 2*SCALE, 4*SCALE);
+      ctx.fillRect(sx + 13*SCALE, sy + 14*SCALE, 2*SCALE, 4*SCALE);
+      // Eyes
+      ctx.fillStyle = '#ff0';
+      ctx.fillRect(sx + 14*SCALE, sy + 5*SCALE, SCALE, SCALE);
+      ctx.fillRect(sx + 17*SCALE, sy + 5*SCALE, SCALE, SCALE);
+    }
+
+    function drawBat(sx, sy, isBoss = false) {
+      const bs = isBoss ? 1.5 : 1;
+      const osx = isBoss ? sx - 4*SCALE : sx;
+      const osy = isBoss ? sy - 2*SCALE : sy;
+      ctx.fillStyle = '#666';
+      // Body
+      ctx.fillRect(osx + 8*SCALE, osy + 6*SCALE, 4*SCALE, 6*SCALE);
+      // Wings
+      ctx.fillStyle = '#555';
+      ctx.fillRect(osx + 2*SCALE, osy + 4*SCALE, 8*SCALE, 3*SCALE);
+      ctx.fillRect(osx + 14*SCALE, osy + 4*SCALE, 8*SCALE, 3*SCALE);
+      ctx.fillRect(osx, osy + 8*SCALE, 6*SCALE, 2*SCALE);
+      ctx.fillRect(osx + 18*SCALE, osy + 8*SCALE, 6*SCALE, 2*SCALE);
+      // Head
+      ctx.fillRect(osx + 10*SCALE, osy + 2*SCALE, 4*SCALE, 4*SCALE);
+      // Eyes
+      ctx.fillStyle = '#f00';
+      ctx.fillRect(osx + 11*SCALE, osy + 3*SCALE, SCALE, SCALE);
+      ctx.fillRect(osx + 14*SCALE, osy + 3*SCALE, SCALE, SCALE);
+    }
+
+    function drawHpBar(x, y, w, h, cur, max, col) {
+      ctx.fillStyle = '#333';
+      ctx.fillRect(x, y, w, h);
+      const pw = Math.max(0, (cur / max) * (w - 4));
+      ctx.fillStyle = col;
+      ctx.fillRect(x + 2, y + 2, pw, h - 4);
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, w, h);
+    }
+
+    function formatNum(n) {
+      if (n >= 1000) return Math.floor(n / 100) / 10 + 'k';
+      return n;
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Camera
+      camX = player.x * TPX - canvas.width / 2 + TPX / 2;
+      camY = player.y * TPX - canvas.height / 2 + TPX / 2;
+      camX = Math.max(0, Math.min(camX, TILE_W * TPX - canvas.width));
+      camY = Math.max(0, Math.min(camY, TILE_H * TPX - canvas.height));
+
+      if (state === 'title') {
+        ctx.fillStyle = '#111';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '48px monospace';
+        ctx.fillText('Pixel RPG', canvas.width / 2, 200);
+        ctx.font = '28px monospace';
+        ctx.fillText('Undertale x Pokemon - Open World', canvas.width / 2, 260);
+        ctx.font = '32px monospace';
+        ctx.fillText('Press SPACE to start / Load', canvas.width / 2, 340);
+        ctx.font = '20px monospace';
+        ctx.fillText('Explore, quest, level up, boss!', canvas.width / 2, 400);
+      } else if (state === 'class_select') {
+        // Same as before but skipped since load/start sets class
+      } else if (state === 'overworld') {
+        // Tiles
+        const startTX = Math.floor(camX / TPX);
+        const endTX = Math.floor((camX + canvas.width) / TPX) + 1;
+        const startTY = Math.floor(camY / TPX);
+        const endTY = Math.floor((camY + canvas.height) / TPX) + 1;
+        for (let ty = startTY; ty < endTY; ty++) {
+          if (ty < 0 || ty >= TILE_H) continue;
+          for (let tx = startTX; tx < endTX; tx++) {
+            if (tx < 0 || tx >= TILE_W) continue;
+            const screenX = tx * TPX - camX;
+            const screenY = ty * TPX - camY;
+            drawTile(screenX, screenY, map[ty][tx]);
+          }
+        }
+
+        // Entities
+        entities.forEach(ent => {
+          const ex = ent.x * TPX - camX;
+          const ey = ent.y * TPX - camY;
+          if (ex + TPX < 0 || ex > canvas.width || ey + TPX < 0 || ey > canvas.height) return;
+          const t = ent.type;
+          if (t.startsWith('wildpet-slime') || t.startsWith('enemy-slime')) drawSlime(ex, ey);
+          else if (t.startsWith('wildpet-wolf') || t.startsWith('enemy-wolf')) drawWolf(ex, ey);
+          else if (t.startsWith('enemy-bat') || t === 'boss-bat') drawBat(ex, ey, t === 'boss-bat');
+          else drawPlayer(ex, ey, t.includes('npc') ? 'npc' : 'goblin');
+        });
+
+        // Player centered
+        const px = canvas.width / 2 - TPX / 2;
+        const py = canvas.height / 2 - TPX / 2;
+        drawPlayer(px, py, player.cls);
+
+        // UI
+        ctx.fillStyle = 'white';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.font = '24px monospace';
+        ctx.fillText(`${player.cls.toUpperCase()} Lv${player.level}`, 20, 35);
+        ctx.fillText(`HP ${player.hp}/${player.maxhp}`, 20, 65);
+        drawHpBar(20, 75, 220, 25, player.hp, player.maxhp, player.hp > player.maxhp * 0.3 ? '#4f4' : '#f44');
+        ctx.font = '20px monospace';
+        if (player.pet) {
+          ctx.fillText(`Pet ${player.pet.type} Lv${player.pet.level}`, 20, 115);
+          drawHpBar(20, 125, 180, 20, player.pet.hp, player.pet.maxhp, '#5f5');
+        }
+        if (player.hasSpell) {
+          ctx.fillText(`Spell: ${classData[player.cls].spell}`, 20, 155);
+        }
+        ctx.fillText(`XP ${formatNum(player.xp)}/${formatNum(player.xpNext)}`, 20, 185);
+        ctx.fillText(`Gold: ${player.gold} Pots: ${player.potions}`, 20, 210);
+        ctx.font = '16px monospace';
+        ctx.fillText('E: Interact | Explore the world!', 20, canvas.height - 30);
+      } else if (state === 'battle') {
+        // Battle BG
+        const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+        grad.addColorStop(0, '#333');
+        grad.addColorStop(1, '#111');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Player left
+        drawPlayer(140, 260, player.cls);
+        // Enemy right
+        if (battle.enemy.type === 'Slime') drawSlime(660, 260);
+        else if (battle.enemy.type === 'Wolf') drawWolf(660, 260);
+        else if (battle.enemy.type.includes('Bat')) drawBat(660, 260, battle.enemy.type === 'Boss Bat');
+        else drawPlayer(660, 260, battle.enemy.cls);
+
+        // HP
+        drawHpBar(140, 240, 220, 20, player.hp, player.maxhp, '#4f4');
+        drawHpBar(600, 240, 220, 20, battle.enemy.hp, battle.enemy.maxhp, '#f44');
+        ctx.font = '20px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(player.cls.toUpperCase(), 250, 235);
+        ctx.fillText(battle.enemy.type, 710, 235);
+
+        // Actions left player, right enemy/pet
+        ctx.fillStyle = 'rgba(0,0,0,0.85)';
+        ctx.fillRect(20, canvas.height - 140, 440, 140);
+        ctx.fillRect(500, canvas.height - 140, 440, 140);
+        ctx.fillStyle = 'white';
+        ctx.textAlign = 'center';
+        ctx.font = '22px monospace';
+        ctx.fillText('1: Attack', 160, canvas.height - 115);
+        ctx.fillText('4: Flee', 160, canvas.height - 85);
+        if (player.hasSpell) ctx.fillText(`2: ${classData[player.cls].spell}`, 160, canvas.height - 45);
+        if (player.potions > 0) ctx.fillText('6: Potion', 160, canvas.height - 15);
+        if (player.pet) ctx.fillText('5: Pet', 640, canvas.height - 115);
+        if (battle.enemy.isWild) ctx.fillText('3: Catch', 640, canvas.height - 85);
+        ctx.textAlign = 'left';
+
+        // Messages
+        battle.messages.slice(-4).forEach((msg, i) => {
+          ctx.fillText(msg, 30, 170 + i * 22);
+        });
+
+        if (!battle.playerTurn) {
+          ctx.fillStyle = '#ff0';
+          ctx.textAlign = 'center';
+          ctx.fillText('Enemy turn...', canvas.width / 2, 110);
+          ctx.textAlign = 'left';
+        }
+      } else if (state === 'victory' || state === 'gameover') {
+        ctx.fillStyle = 'rgba(0,0,0,0.95)';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = state === 'victory' ? '#4f4' : '#f44';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '52px monospace';
+        ctx.fillText(state === 'victory' ? 'VICTORY!' : 'GAME OVER', canvas.width / 2, canvas.height / 2);
+        ctx.fillStyle = 'white';
+        ctx.font = '28px monospace';
+        ctx.fillText('Press R to restart', canvas.width / 2, canvas.height / 2 + 70);
+        ctx.textBaseline = 'middle';
+      }
+
+      // Dialog overlay
+      if (currentDialog) {
+        ctx.fillStyle = 'rgba(0,0,0,0.9)';
+        ctx.fillRect(0, canvas.height - 150, canvas.width, 150);
+        ctx.fillStyle = 'white';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.font = '22px monospace';
+        const lineText = currentDialog.lines[currentDialog.line];
+        ctx.fillText(lineText, 40, canvas.height - 95);
+        ctx.textAlign = 'center';
+        if (currentDialog.isShop) {
+          ctx.fillText('SPACE: Leave  B: Buy', canvas.width / 2, canvas.height - 35);
+        } else {
+          ctx.fillText('SPACE: Next (auto)', canvas.width / 2, canvas.height - 35);
+        }
+        ctx.textAlign = 'left';
+      }
+    }
+
+    // ====================
+    // LOOP & INPUT
+    // ====================
+    function gameLoop() {
+      if (state === 'battle' && !battle.playerTurn && battle.enemyTurnTimer > 0) {
+        battle.enemyTurnTimer--;
+        if (battle.enemyTurnTimer <= 0) {
+          const dmg = Math.max(1, battle.enemy.atk - player.def + Math.floor(Math.random() * 7) - player.level);
+          player.hp -= dmg;
+          battle.messages.push(`${battle.enemy.type} hits ${dmg}!`);
+          if (player.hp <= 0) {
+            state = 'gameover';
+          } else {
+            battle.playerTurn = true;
+          }
+        }
+      }
+
+      if (state === 'overworld' && currentDialog && dialogLineTimer > 0) {
+        dialogLineTimer--;
+        if (dialogLineTimer <= 0) advanceDialog();
+      }
+
+      draw();
+      requestAnimationFrame(gameLoop);
+    }
+
+    window.addEventListener('keydown', (e) => {
+      e.preventDefault();
+      const key = e.key.toLowerCase();
+
+      if (currentDialog) {
+        if (currentDialog.isShop && key === 'b' && currentDialog.canBuy) {
+          player.gold -= 25;
+          player.potions++;
+          saveGame();
+          currentDialog = null;
+          showDialog('Potion bought!');
+        } else if (key === ' ') {
+          advanceDialog();
+        }
+        return;
+      }
+
+      if (state === 'title') {
+        if (key === ' ') {
+          loadGame();
+          if (state !== 'overworld') {
+            state = 'class_select';
+          }
+        }
+      } else if (state === 'class_select') {
+        if (key >= '1' && key <= '4') {
+          const clsList = ['warrior', 'mage', 'druid', 'archer'];
+          const cls = clsList[key.charCodeAt(0) - 49];
+          player.cls = cls;
+          player.atk = classData[cls].atk;
+          player.def = classData[cls].def;
+          player.maxhp = 100;
+          player.hp = 100;
+          player.level = 1;
+          player.xp = 0;
+          player.xpNext = 100;
+          player.gold = 50;
+          player.potions = 3;
+          player.hasSpell = false;
+          player.pet = null;
+          state = 'overworld';
+          saveGame();
+        }
+      } else if (state === 'overworld') {
+        let dx = 0, dy = 0;
+        if (key === 'arrowleft') dx = -1;
+        else if (key === 'arrowright') dx = 1;
+        else if (key === 'arrowup') dy = -1;
+        else if (key === 'arrowdown') dy = 1;
+        else if (key === 'e') interact();
+        if (dx || dy) movePlayer(dx, dy);
+      } else if (state === 'battle') {
+        if (key === '1') playerAction('attack');
+        else if (key === '2' && player.hasSpell) playerAction('spell');
+        else if (key === '3' && battle.enemy.isWild) playerAction('catch');
+        else if (key === '4') playerAction('flee');
+        else if (key === '5' && player.pet) playerAction('pet');
+        else if (key === '6' && player.potions > 0) playerAction('potion');
+      }
+      if ((state === 'victory' || state === 'gameover') && key === 'r') {
+        resetGame();
+      }
+    });
+
+    // Init
+    resetGame(false); // Soft reset, no delete save
+    gameLoop();
+  </script>
+</body>
+</html>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale
